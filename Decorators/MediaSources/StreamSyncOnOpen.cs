@@ -47,36 +47,45 @@ internal sealed class StreamSyncOnOpen(
         return userId != Guid.Empty ? $"{userId}:{key}" : key;
     }
 
+    /// <summary>Whether a sync of the item's streams is under way.</summary>
+    internal bool IsSyncing(Guid itemId) => _lock.IsInFlight(itemId);
+
     /// <summary>
     /// Syncs the item's streams for the user, once at a time per item, and waits for it: the
     /// version list built next lists what the sync wrote. Skipped, so the list has what the
     /// library holds, when <see cref="Slots"/> requests are waiting for a sync already, and,
     /// unless the request is for playback, when the item's sync failed a moment ago.
     /// </summary>
-    internal void SyncNow(
+    /// <param name="background">
+    /// Not to wait for a sync that is still running: the caller answers without its streams.
+    /// </param>
+    /// <returns>Whether the sync is still running (only with <paramref name="background"/>).</returns>
+    internal bool SyncNow(
         BaseItem item,
         Guid userId,
         StremioUri uri,
         string cacheKey,
-        bool playback
+        bool playback,
+        bool background = false
     )
     {
         var syncItemId = (item as Video)?.PrimaryVersionId ?? item.Id;
         if (!playback && _manager.Value.HasStreamSyncFailed(cacheKey, syncItemId))
         {
-            return;
+            return false;
         }
 
         var slots = playback ? _playbackSlots : _pageSlots;
         if (!slots.Wait(0))
         {
             WarnSkipped(item.Id);
-            return;
+            return false;
         }
 
         try
         {
-            SyncAndWait(item, userId, uri, cacheKey);
+            // A background sync holds the slot only while this request waits for it.
+            return SyncAndWait(item, userId, uri, cacheKey, background);
         }
         finally
         {
@@ -103,10 +112,16 @@ internal sealed class StreamSyncOnOpen(
         }
     }
 
-    private void SyncAndWait(BaseItem item, Guid userId, StremioUri uri, string cacheKey)
+    private bool SyncAndWait(
+        BaseItem item,
+        Guid userId,
+        StremioUri uri,
+        string cacheKey,
+        bool background
+    )
     {
         // Bug in web UI that calls the detail page twice. So that's why there's a lock.
-        _lock
+        var sync = _lock
             .RunSingleFlightAsync(
                 item.Id,
                 async ct =>
@@ -152,12 +167,16 @@ internal sealed class StreamSyncOnOpen(
                     await SyncOrRememberFailureAsync(item, userId, cacheKey, ct)
                         .ConfigureAwait(false);
                 }
-            )
-            .GetAwaiter()
-            .GetResult();
+            );
+
+        if (background && !sync.IsCompleted)
+            return true;
+
+        sync.GetAwaiter().GetResult();
 
         // refresh item
         _libraryManager.GetItemById(item.Id);
+        return false;
     }
 
     /// <summary>
